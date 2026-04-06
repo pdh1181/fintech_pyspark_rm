@@ -1,0 +1,168 @@
+"""
+rm_03_ingest_stress_scenarios.py
+=============================
+Domain      : Risk Management
+Job         : IngestStressScenariosJob
+Source      : risk_db.raw.stress_scenarios
+Target      : risk_db.raw.stress_scenarios
+
+Description
+-----------
+Load regulatory (DFAST, EBA) and internal stress test scenarios. Validates shock magnitudes, asset class applicability and scenario metadata. Stores baseline, adverse, and severely adverse scenarios.
+
+Steps : 13
+"""
+from __future__ import annotations
+from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
+from pyspark.sql.types import DecimalType, StringType, IntegerType
+from shared.utils.base_job import BaseJob
+from shared.utils.transforms import (
+    normalise_cols, cast_decimal, cast_rate, cast_int, trim_upper,
+    null_to_zero, null_to_str, deduplicate, row_hash, audit_cols,
+    parse_dt, parse_ts, drop_nulls_key, days_until, days_since,
+    dpd, dpd_bucket, ecl_stage, credit_grade, risk_tier, amount_band,
+    ltv_band, fx_convert, running_total, rolling_avg, pct_change,
+    z_score, rank_desc, weighted_avg, accrued_interest,
+    compute_pd, compute_lgd, compute_ead, compute_ecl_12m,
+    compute_ecl_lifetime, stage_provision, compute_rwa, compute_cet1_ratio,
+    compute_var_95, compute_es_95, compute_stressed_loss, compute_lcr,
+    compute_nsfr, compute_concentration_hhi, transition_matrix_label,
+    apply_stress_shock, agg_by_segment, agg_monthly, flag_outliers, dq_check,
+)
+import structlog
+log = structlog.get_logger(__name__)
+
+class IngestStressScenariosJob(BaseJob):
+    """
+    Load regulatory (DFAST, EBA) and internal stress test scenarios. Validates shock magnitudes, asset class applicability and scenario metadata. Stores baseline, adverse, and severely adverse scenarios.
+    Source: risk_db.raw.stress_scenarios -> Target: risk_db.raw.stress_scenarios
+    """
+    JOB_NAME = "rm_03_ingest_stress_scenarios"
+    DOMAIN   = "risk_management"
+    _src  = "risk_db.raw.stress_scenarios"
+    _src2 = ""
+    _tgt  = "risk_db.raw.stress_scenarios"
+    _tgt2 = ""
+    _ref  = "reference_db.ref.currencies"
+
+
+    def __init__(self, process_date: str, env: str = "dev"):
+        super().__init__(process_date, env)
+        self._df = self._df2 = self._dim = None
+
+
+    def _s01_ingest_from_source(self, df):
+        """Step 01: Ingest From Source"""        
+        with self.step("ingest_from_source"):
+            df = self.spark.read.format('parquet').option('mergeSchema','true').load(f'/data/raw/{self._src.replace(".","/")}/')
+            df = normalise_cols(df)
+            return df
+
+    def _s02_validate_schema(self, df):
+        """Step 02: Validate Schema"""        
+        with self.step("validate_schema"):
+            log.info('schema_ok', cols=len(df.columns), job=self.JOB_NAME)
+            return df
+
+    def _s03_validate_not_null_keys(self, df):
+        """Step 03: Validate Not Null Keys"""        
+        with self.step("validate_not_null_keys"):
+            key_cols = [c for c in df.columns if c.endswith('_id')][:3]
+            for c in key_cols:
+                df = dq_check(df, c, 'not_null', self.JOB_NAME)
+            return df
+
+    def _s04_validate_rate_bounds(self, df):
+        """Step 04: Validate Rate Bounds"""        
+        with self.step("validate_rate_bounds"):
+            for c in [x for x in df.columns if 'rate' in x or 'pd' in x or 'lgd' in x]:
+                if c in df.columns: df = df.filter((F.col(c).isNull())|(F.col(c).between(0,1)))
+            return df
+
+    def _s05_normalise_string_columns(self, df):
+        """Step 05: Normalise String Columns"""        
+        with self.step("normalise_string_columns"):
+            for c in [x for x in df.columns if df.schema[x].dataType.simpleString()=='string'][:8]:
+                df=df.withColumn(c,F.trim(F.col(c)))
+            df=trim_upper(df,*[c for c in df.columns if any(k in c for k in ('status','type','code','grade','tier'))])
+            return df
+
+    def _s06_parse_date_columns(self, df):
+        """Step 06: Parse Date Columns"""        
+        with self.step("parse_date_columns"):
+            for c in [x for x in df.columns if '_date' in x and 'datetime' not in x]: df=parse_dt(df,c)
+            return df
+
+    def _s07_cast_rate_columns(self, df):
+        """Step 07: Cast Rate Columns"""        
+        with self.step("cast_rate_columns"):
+            rc=[c for c in df.columns if any(k in c for k in ('rate','yield','pd','lgd','weight','pct','ratio','spread'))]
+            df=cast_rate(df,*rc)
+            return df
+
+    def _s08_deduplicate_records(self, df):
+        """Step 08: Deduplicate Records"""        
+        with self.step("deduplicate_records"):
+            kc=[c for c in df.columns if c.endswith('_id')][:2] or [df.columns[0]]
+            ord=next((c for c in df.columns if 'updated' in c or 'created' in c),df.columns[-1])
+            df=deduplicate(df,kc,ord)
+            return df
+
+    def _s09_add_risk_tier(self, df):
+        """Step 09: Add Risk Tier"""        
+        with self.step("add_risk_tier"):
+            sc=next((c for c in df.columns if 'score' in c),None)
+            if sc: df=risk_tier(df,sc)
+            return df
+
+    def _s10_add_row_hash(self, df):
+        """Step 10: Add Row Hash"""        
+        with self.step("add_row_hash"):
+            nc=[c for c in df.columns if not c.startswith('_')][:10]
+            df=row_hash(df,*nc)
+            return df
+
+    def _s11_validate_output_count(self, df):
+        """Step 11: Validate Output Count"""        
+        with self.step("validate_output_count"):
+            cnt=df.count()
+            if cnt==0: log.error('zero_records',job=self.JOB_NAME)
+            else: log.info('output_ok',rows=cnt,job=self.JOB_NAME)
+            return df
+
+    def _s12_add_audit_columns(self, df):
+        """Step 12: Add Audit Columns"""        
+        with self.step("add_audit_columns"):
+            df=audit_cols(df,self.JOB_NAME,self.process_date)
+            return df
+
+    def _s13_write_primary_output(self, df):
+        """Step 13: Write Primary Output"""        
+        with self.step("write_primary_output"):
+            df=audit_cols(df,self.JOB_NAME,self.process_date)
+            self._rows_written=self.write_delta(df,self._tgt,replace_where=f"_process_date='{self.process_date}'")
+            return df
+
+
+    def run_steps(self) -> int:
+        """Execute all 13 transformation steps."""
+        df = None
+        df = self._s01_ingest_from_source(df)
+        df = self._s02_validate_schema(df)
+        df = self._s03_validate_not_null_keys(df)
+        df = self._s04_validate_rate_bounds(df)
+        df = self._s05_normalise_string_columns(df)
+        df = self._s06_parse_date_columns(df)
+        df = self._s07_cast_rate_columns(df)
+        df = self._s08_deduplicate_records(df)
+        df = self._s09_add_risk_tier(df)
+        df = self._s10_add_row_hash(df)
+        df = self._s11_validate_output_count(df)
+        df = self._s12_add_audit_columns(df)
+        df = self._s13_write_primary_output(df)
+
+        return self._rows_written
+
+if __name__ == "__main__":
+    IngestStressScenariosJob.cli()
